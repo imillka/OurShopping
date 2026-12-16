@@ -1,4 +1,4 @@
-const CACHE = 'our-shopping-shell-v13';
+const CACHE = 'our-shopping-shell-v14';
 const ROOT = new URL('./', self.location.href).href;
 const SDK = 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2';
 const ASSETS = [
