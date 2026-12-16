@@ -540,6 +540,17 @@ input, textarea, [contenteditable="true"] {
 .store-group-heading { font-size: 15px; padding: 12px 6px 6px; margin: 0; color: #075ac7; border-bottom: 1px solid #edf0f4; }
 .store-field { font-size: 13px; }
 .store-field select { min-height: 43px; }
+.receipt-tabs { margin: 8px 0 14px; }
+.receipt-card { margin-bottom: 12px; }
+.receipt-line { border-top: 1px solid #e8ebf2; padding: 13px 0; }
+.receipt-line > .row { align-items: flex-start; gap: 12px; }
+.receipt-line > .row > strong:last-child { white-space: nowrap; }
+.receipt-link { background: #edf5ff; padding: 9px; border-radius: 12px; margin: 8px 0; gap: 8px; }
+.receipt-link-form summary { color: #0758c7; font-weight: 600; padding: 8px 0; cursor: pointer; }
+.receipt-link-form form { display: grid; gap: 10px; padding: 8px 0; }
+.receipt-link-form label { display: grid; gap: 5px; }
+.receipt-link-form label.row { display: flex; align-items: center; }
+.receipt-link-form input[type=checkbox] { width: 20px; height: 20px; flex: none; }
 </style>
 </head>
 <body>
@@ -740,6 +751,7 @@ document.querySelectorAll('[data-tab]').forEach(button => {
   button.onclick = () => showTab(button.dataset.tab);
 });
 $('authForm').onsubmit=async e=>{e.preventDefault();$('authError').textContent='Входим…';const {error}=await sb.auth.signInWithPassword({email:$('email').value.trim(),password:$('password').value});$('authError').textContent=error?error.message:'';if(!error){showLaunchState('launch');await init()}};
+let receipts=[],receiptItems=[],receiptLinks=[],receiptsReady=false,budgetView='summary',receiptFilter='all',receiptBusy=false;
 let purchaseFilter = 'all';
 let purchaseOrder = 'purchased';
 let refreshVersion = 0;
@@ -764,6 +776,9 @@ async function subscribeToList() {
     .on('postgres_changes', {event: '*', schema: 'public', table: 'shopping_stores', filter: 'space_id=eq.' + currentId}, onChange)
     .on('postgres_changes', {event: '*', schema: 'public', table: 'shopping_categories', filter: 'space_id=eq.' + currentId}, onChange)
     .on('postgres_changes', {event: '*', schema: 'public', table: 'shopping_product_categories', filter: 'space_id=eq.' + currentId}, onChange)
+    .on('postgres_changes',{event:'*',schema:'public',table:'receipts',filter:'space_id=eq.'+currentId},onChange)
+    .on('postgres_changes',{event:'*',schema:'public',table:'receipt_items',filter:'space_id=eq.'+currentId},onChange)
+    .on('postgres_changes',{event:'*',schema:'public',table:'receipt_item_links',filter:'space_id=eq.'+currentId},onChange)
     .subscribe();
   await refresh();
 }
@@ -781,7 +796,10 @@ async function refresh() {
       sb.from('space_members').select('user_id,display_name').eq('space_id', workspace.id).order('display_name'),
       loadSharedShoppingIcons(workspace.id),
       loadShoppingCategories(workspace.id),
-      loadShoppingStores(workspace.id)
+      loadShoppingStores(workspace.id),
+      sb.from('receipts').select('*').eq('space_id',workspace.id).order('created_at',{ascending:false}),
+      sb.from('receipt_items').select('*').eq('space_id',workspace.id).order('line_number'),
+      sb.from('receipt_item_links').select('*').eq('space_id',workspace.id)
     ]);
   } catch (error) {
     if (user?.id === account && version === refreshVersion) setConnectionUnavailable(true);
@@ -805,6 +823,10 @@ async function refresh() {
     productIcons,
     productCategories,
     stores,
+    receipts: results.slice(6).every(r=>!r.error) ? results[6].data || [] : offlineState.snapshot?.receipts || [],
+    receiptItems: results.slice(6).every(r=>!r.error) ? results[7].data || [] : offlineState.snapshot?.receiptItems || [],
+    receiptLinks: results.slice(6).every(r=>!r.error) ? results[8].data || [] : offlineState.snapshot?.receiptLinks || [],
+    receiptsReady: results.slice(6).every(r=>!r.error),
     meals: dishes.data || [],
     members: (people.data || []).sort((a, b) => Number(a.display_name.startsWith('❤')) - Number(b.display_name.startsWith('❤')))
   };
@@ -986,6 +1008,7 @@ function quantityLabel(rows, getQuantity = row => row.quantity, unitlessLabel = 
 }
 
 function groupProducts(rows, purchasesByName) {
+  rows=rows.map(receiptEffectiveItem);
   const groups = new Map();
   for (const item of rows) {
     const key = productKey(item.name);
@@ -1006,7 +1029,7 @@ function groupProducts(rows, purchasesByName) {
 }
 
 function checkedBox(group, deferred = false) {
-  const ids = deferred ? '' : (group.purchaseRows ?? group.rows).map(item => item.id).join(',');
+  const ids = deferred ? '' : (group.purchaseRows ?? group.rows).filter(item=>!item.receiptCompleted).map(item => item.id).join(',');
   return `<input class="check" type="checkbox" ${ids ? `data-check="${escape(ids)}"` : (deferred ? 'disabled title="Блюдо отложено"' : 'disabled title="Нет в списке покупок"')} aria-label="${escape(group.name)}" ${group.purchased ? 'checked' : ''} ${group.partial ? 'data-partial' : ''}>`;
 }
 
@@ -1411,6 +1434,8 @@ function storeField(selected = '') {
   return `<label class="store-field">Магазин<select name="storeId"><option value="">Без магазина</option>${shoppingStores().map(store => `<option value="${escape(store.id)}" ${store.id === selected ? 'selected' : ''}>${escape(store.name)}</option>`).join('')}</select></label>`;
 }
 function purchaseMeta(rows) {
+  const actual = rows.flatMap(row=>receiptLinks.filter(link=>link.shopping_item_id===row.id));
+  if(actual.length) return `<span class="purchase-price"><small>По чекам</small>${money(actual.reduce((s,l)=>s+Number(l.allocated_price),0))}</span>`;
   const prices = rows.filter(row => row.price != null);
   const total = prices.reduce((sum, row) => sum + Math.round(Number(row.price) * 100), 0) / 100;
   const stores = [...new Set(rows.map(row => row.store_id || ''))];
@@ -2841,13 +2866,67 @@ function sectionHeading(iconName, title, badge = '') {
   </div>`;
 }
 
+
+function receiptEffectiveItem(item){
+ return receiptLinks.some(l=>l.shopping_item_id===item.id&&l.completes_purchase)?{...item,purchased:true,receiptCompleted:true}:item;
+}
+function receiptTotals(rows,actualRows,links){
+ const cents=n=>Math.round(Number(n||0)*100),linked=new Set(links.map(l=>l.shopping_item_id));
+ const receipts=actualRows.reduce((s,r)=>s+cents(r.total_price),0);
+ const allocated=links.reduce((s,l)=>s+cents(l.allocated_price),0);
+ const manual=rows.reduce((s,r)=>s+(!r.recipe_only&&r.purchased&&!linked.has(r.id)?cents(r.price):0),0);
+ return {actual:(receipts+manual)/100,receipts:receipts/100,unallocated:(receipts-allocated)/100};
+}
+function receiptBudgetTabs(){
+ return '<div class="meal-filters receipt-tabs">'+[['summary','Бюджет'],['receipts','Чеки ('+receipts.length+')']].map(([k,t])=>'<button type="button" class="meal-filter" data-budget-view="'+k+'" aria-pressed="'+(budgetView===k)+'">'+t+'</button>').join('')+'</div>';
+}
+function renderReceipts(){
+ if(!receiptsReady&&!receipts.length)return '<div class="card">Чеки пока недоступны. Проверьте подключение.</div>';
+ const totals=receiptTotals(items,receiptItems,receiptLinks);
+ const options=items.filter(i=>!i.recipe_only).sort((a,b)=>a.name.localeCompare(b.name,'ru'));
+ const label=i=>escape(i.name+' · '+(i.quantity||'1 шт.')+' · '+(meals.find(m=>m.id===i.meal_id)?.name||'Отдельная покупка')+(i.purchased?' · уже отмечено':''));
+ return '<div class="card"><h2>Реальные покупки</h2><p class="muted">Привяжите товары из чека к продуктам списка. Названия могут отличаться. До привязки ручные цены могут дублировать расходы.</p><h2>'+money(totals.receipts)+'</h2><p class="muted small">Не распределено: '+money(totals.unallocated)+'</p><div class="meal-filters">'+[['all','Все'],['unlinked','Не распределены']].map(([k,t])=>'<button type="button" class="meal-filter" data-receipt-filter="'+k+'" aria-pressed="'+(receiptFilter===k)+'">'+t+'</button>').join('')+'</div></div>'+
+ (receipts.map(receipt=>{
+  const lines=receiptItems.filter(i=>i.receipt_id===receipt.id);
+  const sum=lines.reduce((s,i)=>s+Number(i.total_price),0);
+  const content=lines.map(line=>{
+   const links=receiptLinks.filter(l=>l.receipt_item_id===line.id);
+   const left=Math.round((Number(line.total_price)-links.reduce((s,l)=>s+Number(l.allocated_price),0))*100)/100;
+   if(receiptFilter==='unlinked'&&links.length&&left<=0)return '';
+   const linkedIds=new Set(links.map(l=>l.shopping_item_id));
+   return '<div class="receipt-line"><div class="row between"><strong>'+escape(line.name)+'</strong><strong>'+money(line.total_price)+'</strong></div><p class="muted small">'+escape(line.quantity||'Количество не указано')+' · '+(!links.length?'Не привязано':left>0?'Осталось распределить '+money(left):'Распределено')+'</p>'+
+   links.map(l=>'<div class="receipt-link row"><div class="grow">'+(items.find(i=>i.id===l.shopping_item_id)?label(items.find(i=>i.id===l.shopping_item_id)):'Удалённый продукт')+'<div class="muted small">'+money(l.allocated_price)+' '+escape(l.allocated_quantity||'')+(l.completes_purchase?' · куплено':' · частично')+'</div></div><button type="button" class="link" data-receipt-unlink="'+escape(l.id)+'" aria-label="Отвязать">✕</button></div>').join('')+
+   '<details class="receipt-link-form"><summary>＋ Привязать продукт</summary><form data-receipt-link="'+escape(line.id)+'"><label>Продукт<select name="shopping" required><option value="">Выберите продукт</option>'+options.filter(i=>!linkedIds.has(i.id)).map(i=>'<option value="'+escape(i.id)+'">'+label(i)+'</option>').join('')+'</select></label><label>Сумма, ₽<input name="amount" type="number" min="0" max="'+Math.max(0,left)+'" step="0.01" value="'+Math.max(0,left)+'" required></label><label>Количество (необязательно)<input name="quantity" maxlength="120" placeholder="Например, 250 г"></label><label class="row"><input type="checkbox" name="complete"> Этого достаточно, продукт куплен</label><button class="btn" type="submit">Привязать</button></form></details></div>';
+  }).join('');
+  return content?'<section class="card receipt-card"><div class="row between"><h2>'+escape(receipt.store_name)+'</h2><strong>'+money(sum)+'</strong></div><p class="muted small">'+escape(receipt.purchased_on||'Дата не указана')+' · '+lines.length+' поз.</p>'+content+'</section>':'';
+ }).join('')||'<div class="card empty">Нет чеков или нераспределённых позиций.</div>');
+}
+$('budget').addEventListener('click',async event=>{
+ const view=event.target.closest('[data-budget-view]');if(view){budgetView=view.dataset.budgetView;render();return;}
+ const filter=event.target.closest('[data-receipt-filter]');if(filter){receiptFilter=filter.dataset.receiptFilter;render();return;}
+ const unlink=event.target.closest('[data-receipt-unlink]');
+ if(!unlink||receiptBusy||mutationNeedsInternet()||!confirm('Отвязать товар? Сам чек и исходные отметки сохранятся.'))return;
+ receiptBusy=true;unlink.disabled=true;
+ try{const {error}=await sb.from('receipt_item_links').delete().eq('space_id',space.id).eq('id',unlink.dataset.receiptUnlink);if(error)throw error;await refresh();}
+ catch(e){alert(e.message||'Не удалось отвязать товар.');}finally{receiptBusy=false;unlink.disabled=false;}
+});
+$('budget').addEventListener('submit',async event=>{
+ const form=event.target.closest('[data-receipt-link]');if(!form)return;event.preventDefault();
+ if(receiptBusy||mutationNeedsInternet()||!form.reportValidity())return;
+ const f=new FormData(form),values={space_id:space.id,receipt_item_id:form.dataset.receiptLink,shopping_item_id:String(f.get('shopping')),allocated_price:Number(f.get('amount')),allocated_quantity:String(f.get('quantity')||'').trim()||null,completes_purchase:f.has('complete')};
+ receiptBusy=true;const button=form.querySelector('button');button.disabled=true;
+ try{const {error}=await sb.from('receipt_item_links').insert(values);if(error)throw error;await refresh();}
+ catch(e){alert(e.message||'Не удалось привязать товар.');}finally{receiptBusy=false;button.disabled=false;}
+});
+
 function render(){if(!user)return;if(!space){$('headerPeople').innerHTML='';$('home').innerHTML='<div class="card"><h2>Ждём приглашения 💌</h2><p>Аккаунт создан, но ещё не добавлен в общее пространство. Попросите администратора добавить участника.</p><button class="btn alt" id="logout">Выйти</button></div>';$('logout').onclick=signOutFromApp;for(const id of ['shopping','meals','budget'])$(id).innerHTML='';return}
   const drafts = snapshotDrafts();
   const purchases = activePurchases();
   const groups = groupProducts(purchases);
   const done = groups.filter(group => group.purchased).length;
   const pct = groups.length ? Math.round(done / groups.length * 100) : 0;
-  const total = items.reduce((sum, item) => sum + (!item.recipe_only && item.purchased ? Math.round(Number(item.price || 0) * 100) : 0), 0) / 100;
+  const totals=receiptTotals(items,receiptItems,receiptLinks);
+  const total=totals.actual;
   const estimatedTotal = purchases.reduce((sum, item) => sum + Math.round(Number(item.price || 0) * 100), 0) / 100;
   const missingPrices = purchases.filter(item => item.price == null).length;
   const estimateNote = !purchases.length ? 'Добавьте продукты и укажите цены в списке покупок.'
@@ -2858,17 +2937,17 @@ function render(){if(!user)return;if(!space){$('headerPeople').innerHTML='';$('h
   if ($('productSettingsDialog').open) { renderProductSettings(groups); renderShoppingStores(); }
   renderMeals(groups);
   observeMealPhotos();
-  $('budget').innerHTML = sectionHeading('budget', 'Бюджет') + `
+  $('budget').innerHTML = sectionHeading('budget', 'Бюджет') + receiptBudgetTabs() + (budgetView === 'receipts' ? renderReceipts() : `
     <div class="card">
       <div class="muted">Потрачено на отмеченные покупки</div>
       <h1>${money(total)}</h1>
-      <p class="muted small">В расчёт входят цены отмеченных покупок, в том числе из отложенных блюд.</p>
+      <p class="muted small">Чеки + отмеченные покупки без привязки. Привязанные ручные цены не суммируются повторно. ${receiptsReady ? '' : 'Данные чеков могут быть неполными.'}</p>
     </div>
     <div class="card" id="budgetEstimate">
       <div class="muted">Примерная стоимость продуктов</div>
       <h1>${money(estimatedTotal)}</h1>
       <p class="muted small">${estimateNote}</p>
-    </div>`;
+    </div><div class="card"><div class="muted">По импортированным чекам</div><h2>${money(totals.receipts)}</h2><p class="muted small">Не распределено: ${money(totals.unallocated)}</p><button class="btn alt" data-budget-view="receipts">Открыть чеки</button></div>`);
   restoreDrafts(drafts);
   bindPurchaseForms();
 }
@@ -2987,6 +3066,7 @@ function applySavedPurchases(shouldRender = true) {
   });
   meals = snapshot.meals;
   members = snapshot.members;
+  receipts=snapshot.receipts||[];receiptItems=snapshot.receiptItems||[];receiptLinks=snapshot.receiptLinks||[];receiptsReady=!!snapshot.receiptsReady;
   publishSyncStatus();
   if (shouldRender) render();
 }
@@ -3041,6 +3121,7 @@ function resetAccountView() {
   user = space = null;
   offlineState = emptyOfflineState();
   items = meals = members = [];
+  receipts=[];receiptItems=[];receiptLinks=[];receiptsReady=false;budgetView='summary';receiptFilter='all';
   syncIssue = false;
   mealPhotoObserver?.disconnect();
   for (const path of mealPhotoCache.keys()) releaseMealPhoto(path);
