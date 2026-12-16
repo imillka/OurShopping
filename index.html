@@ -260,6 +260,12 @@ main:has(.meal-page-view) { padding-bottom: calc(28px + env(safe-area-inset-bott
 .meal-tile-title { margin: 0 0 6px; font-size: clamp(15px, 4.4vw, 23px); letter-spacing: -.03em; line-height: 1.1; overflow-wrap: anywhere; }
 .meal-tile-count, .meal-tile-progress { margin: 0; color: #4d566f; line-height: 1.2; font-size: clamp(11px, 3.25vw, 15px); }
 .meal-tile-progress { font-size: clamp(10px, 2.85vw, 14px); }
+.meal-deferred-label { display: flex; align-items: center; gap: 5px; margin: 8px 0 0; color: #765517; font-size: 13px; font-weight: 600; }
+.meal-deferred-label .icon { width: 16px; height: 16px; flex: none; }
+.meal-deferred-notice { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 12px; margin: 12px 0; border-radius: 16px; background: #fff3da; color: #765517; font-size: 14px; }
+.meal-deferred-notice p { flex: 1 1 170px; margin: 0; }
+.meal-deferred-notice button { border: 0; border-radius: 10px; background: #fff; padding: 9px 12px; color: #0758c7; font-weight: 700; }
+.meal-deferred-notice button:disabled { opacity: .55; }
 .meal-tile .bar { height: 9px; margin: 12px 0 7px; background: #e4e8f1; }
 .meal-tile .bar i, .meal-ingredients-card .bar i { background: #20b729; }
 .meal-tile-chevron { justify-self: end; color: #26324a; width: 22px; height: 22px; pointer-events: none; }
@@ -999,9 +1005,9 @@ function groupProducts(rows, purchasesByName) {
   });
 }
 
-function checkedBox(group) {
-  const ids = (group.purchaseRows ?? group.rows).map(item => item.id).join(',');
-  return `<input class="check" type="checkbox" ${ids ? `data-check="${escape(ids)}"` : 'disabled title="Нет в списке покупок"'} aria-label="${escape(group.name)}" ${group.purchased ? 'checked' : ''} ${group.partial ? 'data-partial' : ''}>`;
+function checkedBox(group, deferred = false) {
+  const ids = deferred ? '' : (group.purchaseRows ?? group.rows).map(item => item.id).join(',');
+  return `<input class="check" type="checkbox" ${ids ? `data-check="${escape(ids)}"` : (deferred ? 'disabled title="Блюдо отложено"' : 'disabled title="Нет в списке покупок"')} aria-label="${escape(group.name)}" ${group.purchased ? 'checked' : ''} ${group.partial ? 'data-partial' : ''}>`;
 }
 
 function purchaseStatus(group) {
@@ -1540,7 +1546,7 @@ $('shopping').addEventListener('click', event => {
   event.preventDefault();
   $('addShoppingCategory').reset();
   $('productSettingsStatus').textContent = '';
-  renderProductSettings(groupProducts(items.filter(item => !item.recipe_only)));
+  renderProductSettings(groupProducts(activePurchases()));
   resetShoppingStoreForm();
   $('shoppingStoreStatus').textContent = '';
   setShoppingSettingsTab(shoppingSettingsTab);
@@ -2054,6 +2060,7 @@ const mealIcons = {
   back: '<path d="m15 4-8 8 8 8"/>',
   next: '<path d="m9 5 7 7-7 7"/>',
   favorite: '<path d="M12 20c-4-2.9-9-6.8-9-11a4.8 4.8 0 0 1 9-2.3A4.8 4.8 0 0 1 21 9c0 4.2-5 8.1-9 11Z"/>',
+  deferred: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
   calendar: '<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M7 3v4m10-4v4M3 10h18"/>',
   share: '<path d="M12 15V2m-4 4 4-4 4 4M7 9H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-9a2 2 0 0 0-2-2h-2"/>',
   clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
@@ -2065,6 +2072,36 @@ const mealIcons = {
 Object.assign(icons, mealIcons);
 
 let mealListFilter = 'all';
+const pendingMealDeferrals = new Set();
+
+function activePurchases() {
+  const deferredIds = new Set(meals.filter(meal => meal.deferred === true).map(meal => meal.id));
+  return items.filter(item => !item.recipe_only && !deferredIds.has(item.meal_id));
+}
+
+async function toggleMealDeferred(id) {
+  const meal = meals.find(row => row.id === id);
+  if (!meal || !space || pendingMealDeferrals.has(id) || mutationNeedsInternet()) return;
+  if (typeof meal.deferred !== 'boolean') {
+    alert('Сначала обновите базу данных: выполните meal-deferred.sql.');
+    return;
+  }
+  const account = user.id;
+  const workspace = space.id;
+  pendingMealDeferrals.add(id);
+  render();
+  try {
+    const {error} = await sb.from('meals').update({deferred: !meal.deferred})
+      .eq('space_id', workspace).eq('id', id).select('id,deferred').single();
+    if (error) throw error;
+    if (user?.id === account && space?.id === workspace) await refresh();
+  } catch (error) {
+    if (user?.id === account && space?.id === workspace) alert(error.message || 'Не удалось изменить статус блюда.');
+  } finally {
+    pendingMealDeferrals.delete(id);
+    if (user?.id === account && space?.id === workspace) render();
+  }
+}
 let mealPageTab = 'ingredients';
 let mealPreferences = {};
 let createMealOpen = false;
@@ -2155,16 +2192,20 @@ function mealProgressBar(percent) {
 }
 
 function renderMealList(byMeal, purchasesByName) {
-  const favorites = meals.filter(meal => mealPreferences[meal.id]?.favorite);
-  const planned = meals.filter(meal => mealPreferences[meal.id]?.planned);
+  const filterScroll = $('meals').querySelector('.meal-filters')?.scrollLeft || 0;
+  const active = meals.filter(meal => !meal.deferred);
+  const deferred = meals.filter(meal => meal.deferred === true);
+  const favorites = active.filter(meal => mealPreferences[meal.id]?.favorite);
+  const planned = active.filter(meal => mealPreferences[meal.id]?.planned);
   const tabs = [
-    ['all', '', 'Все блюда', meals.length],
+    ['all', '', 'Все блюда', active.length],
     ['favorite', 'favorite', 'Избранное', favorites.length],
     ['planned', 'calendar', 'В планах', planned.length],
+    ['deferred', 'deferred', 'Отложенные', deferred.length],
   ];
-  const visible = mealListFilter === 'favorite' ? favorites : mealListFilter === 'planned' ? planned : meals;
+  const visible = mealListFilter === 'favorite' ? favorites : mealListFilter === 'planned' ? planned : mealListFilter === 'deferred' ? deferred : active;
   const tiles = visible.map(meal => {
-    const ingredients = groupProducts(byMeal.get(meal.id) || [], purchasesByName);
+    const ingredients = groupProducts(byMeal.get(meal.id) || [], meal.deferred ? undefined : purchasesByName);
     const {done, total, percent} = mealProgress(ingredients);
     return `<article class="meal-tile">
       <a class="meal-tile-link" href="${escape(mealHref(meal.id))}" data-meal-open="${escape(meal.id)}">
@@ -2172,12 +2213,12 @@ function renderMealList(byMeal, purchasesByName) {
         <div>
           <h2 class="meal-tile-title">${escape(meal.name)}</h2>
           <p class="meal-tile-count">${ingredientCountLabel(ingredients.length)}</p>
-          ${total ? mealProgressBar(percent) + `<p class="meal-tile-progress">Куплено ${done} из ${total}</p>` : ''}
+          ${meal.deferred ? `<p class="meal-deferred-label">${icon('deferred')} Отложено</p>` : total ? mealProgressBar(percent) + `<p class="meal-tile-progress">Куплено ${done} из ${total}</p>` : ''}
         </div>
       </a>
       <span class="meal-tile-chevron">${icon('next')}</span>
       ${mealHeart(meal)}
-      ${percent === 100 ? `<span class="meal-card-complete" aria-label="Все ингредиенты куплены">${icon('done')}</span>` : ''}
+      ${!meal.deferred && percent === 100 ? `<span class="meal-card-complete" aria-label="Все ингредиенты куплены">${icon('done')}</span>` : ''}
     </article>`;
   }).join('');
   $('meals').innerHTML = `
@@ -2192,8 +2233,9 @@ function renderMealList(byMeal, purchasesByName) {
         ${glyph ? icon(glyph) : ''} ${label} <span class="meal-filter-count">${count}</span>
       </button>`).join('')}
     </div>
-    <div class="meal-tiles">${tiles || '<div class="card empty">' + (mealListFilter === 'all' ? 'Пока нет блюд.' : 'Здесь пока пусто.') + '</div>'}</div>
+    <div class="meal-tiles">${tiles || '<div class="card empty">' + (mealListFilter === 'all' ? 'Пока нет активных блюд.' : mealListFilter === 'deferred' ? 'Нет отложенных блюд.' : 'Здесь пока пусто.') + '</div>'}</div>
   `;
+  $('meals').querySelector('.meal-filters').scrollLeft = filterScroll;
   $('showAddMeal').onclick = () => {
     createMealOpen = !createMealOpen;
     $('addMeal').hidden = !createMealOpen;
@@ -2301,7 +2343,7 @@ function renderMealIngredients(meal, ingredients) {
       const purchaseLabel = group.rows.every(row => row.recipe_only) ? 'Только для рецепта'
         : group.quantity !== quantityLabel(group.rows, recipeAmount) ? 'Купить: ' + displayShoppingQuantity(group.quantity) : '';
       return `<div class="row meal-ingredient-line${group.purchased ? ' meal-ingredient-bought' : ''}">
-      ${checkedBox(group)}
+      ${checkedBox(group, meal.deferred === true)}
       <div class="grow">
         <div class="itemname">${escape(group.name)}</div>
         ${purchaseLabel || group.partial ? `<div class="muted small">${escape(group.partial ? purchaseStatus(group) : purchaseLabel)}</div>` : ''}
@@ -2373,6 +2415,7 @@ function renderMealDetail(meal, ingredients) {
             <div class="meal-menu-panel">
               ${canEdit ? `<button type="button" data-meal-edit="${escape(meal.id)}">Редактировать</button>` : ''}
               <button type="button" data-meal-plan="${escape(meal.id)}">${planned ? 'Убрать из планов' : 'В планы'}</button>
+              <button type="button" data-meal-defer="${escape(meal.id)}" ${pendingMealDeferrals.has(meal.id) ? 'disabled' : ''}>${meal.deferred ? 'Вернуть в покупки' : 'Отложить блюдо'}</button>
               <button type="button" class="meal-action-danger" data-mealdel="${escape(meal.id)}">Удалить блюдо</button>
             </div>
           </details>
@@ -2383,6 +2426,7 @@ function renderMealDetail(meal, ingredients) {
         <h1>${escape(meal.name)}</h1>
         ${mealHeart(meal)}
       </div>
+      ${meal.deferred ? `<div class="meal-deferred-notice"><p><strong>Блюдо отложено.</strong><br>Ингредиенты не входят в общий список покупок.</p><button type="button" data-meal-defer="${escape(meal.id)}" ${pendingMealDeferrals.has(meal.id) ? 'disabled' : ''}>Вернуть в покупки</button></div>` : ''}
       ${renderMealFacts(meal)}
       <div class="meal-tabs" aria-label="Информация о блюде">
         ${tabs.map(([key, title]) => `<button type="button" data-meal-tab="${key}" aria-controls="meal-panel-${key}" aria-pressed="${mealPageTab === key}">${key === 'recipe' ? icon('play') : ''}${title}</button>`).join('')}
@@ -2441,7 +2485,7 @@ function renderMeals(purchaseGroups) {
   }
   if (id) {
     const meal = meals.find(row => row.id === id);
-    if (meal) renderMealDetail(meal, groupProducts(byMeal.get(meal.id) || [], purchasesByName));
+    if (meal) renderMealDetail(meal, groupProducts(byMeal.get(meal.id) || [], meal.deferred ? undefined : purchasesByName));
     else {
       $('meals').innerHTML = '<div class="card"><h2>Блюдо не найдено</h2><button type="button" class="btn alt" id="mealBack">К списку блюд</button></div>';
       $('mealBack').onclick = closeMealPage;
@@ -2467,6 +2511,11 @@ $('meals').addEventListener('click', async event => {
   const plan = event.target.closest('[data-meal-plan]');
   if (plan) {
     toggleMealPreference(plan.dataset.mealPlan, 'planned');
+    return;
+  }
+  const defer = event.target.closest('[data-meal-defer]');
+  if (defer) {
+    await toggleMealDeferred(defer.dataset.mealDefer);
     return;
   }
   const filter = event.target.closest('[data-meal-filter]');
@@ -2794,16 +2843,16 @@ function sectionHeading(iconName, title, badge = '') {
 
 function render(){if(!user)return;if(!space){$('headerPeople').innerHTML='';$('home').innerHTML='<div class="card"><h2>Ждём приглашения 💌</h2><p>Аккаунт создан, но ещё не добавлен в общее пространство. Попросите администратора добавить участника.</p><button class="btn alt" id="logout">Выйти</button></div>';$('logout').onclick=signOutFromApp;for(const id of ['shopping','meals','budget'])$(id).innerHTML='';return}
   const drafts = snapshotDrafts();
-  const purchases = items.filter(item => !item.recipe_only);
+  const purchases = activePurchases();
   const groups = groupProducts(purchases);
   const done = groups.filter(group => group.purchased).length;
   const pct = groups.length ? Math.round(done / groups.length * 100) : 0;
-  const total = purchases.reduce((sum, item) => sum + (item.purchased ? Math.round(Number(item.price || 0) * 100) : 0), 0) / 100;
+  const total = items.reduce((sum, item) => sum + (!item.recipe_only && item.purchased ? Math.round(Number(item.price || 0) * 100) : 0), 0) / 100;
   const estimatedTotal = purchases.reduce((sum, item) => sum + Math.round(Number(item.price || 0) * 100), 0) / 100;
   const missingPrices = purchases.filter(item => item.price == null).length;
   const estimateNote = !purchases.length ? 'Добавьте продукты и укажите цены в списке покупок.'
     : missingPrices === purchases.length ? 'Укажите цены в списке покупок, чтобы рассчитать примерную стоимость.'
-    : 'Весь список, включая уже купленное.' + (missingPrices ? ' Позиций без цены: ' + missingPrices + '. Они не включены в сумму.' : '');
+    : 'Активный список, включая уже купленное. Отложенные блюда не учитываются.' + (missingPrices ? ' Позиций без цены: ' + missingPrices + '. Они не включены в сумму.' : '');
   renderHome(groups, done, pct, total);
   renderShopping(groups, done);
   if ($('productSettingsDialog').open) { renderProductSettings(groups); renderShoppingStores(); }
@@ -2813,7 +2862,7 @@ function render(){if(!user)return;if(!space){$('headerPeople').innerHTML='';$('h
     <div class="card">
       <div class="muted">Потрачено на отмеченные покупки</div>
       <h1>${money(total)}</h1>
-      <p class="muted small">В расчёт входят цены отмеченных покупок.</p>
+      <p class="muted small">В расчёт входят цены отмеченных покупок, в том числе из отложенных блюд.</p>
     </div>
     <div class="card" id="budgetEstimate">
       <div class="muted">Примерная стоимость продуктов</div>
