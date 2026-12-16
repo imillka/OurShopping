@@ -551,6 +551,36 @@ input, textarea, [contenteditable="true"] {
 .receipt-link-form label { display: grid; gap: 5px; }
 .receipt-link-form label.row { display: flex; align-items: center; }
 .receipt-link-form input[type=checkbox] { width: 20px; height: 20px; flex: none; }
+
+/* Compact purchase metadata: real shop logos, nonbreaking prices and quantities. */
+#shopping .purchase-compact {
+  grid-template-columns: 21px 28px minmax(0,1fr) max-content max-content max-content;
+  gap: 5px;
+}
+#shopping .purchase-compact .itemname { min-width:0; overflow-wrap:anywhere; }
+#shopping .purchase-compact .purchase-price {
+  white-space:nowrap; overflow-wrap:normal; font-variant-numeric:tabular-nums;
+  font-size:clamp(12px,3.55vw,16px); line-height:1.15;
+}
+#shopping .purchase-compact .purchase-price small { font-size:9px; white-space:nowrap; }
+#shopping .purchase-compact .purchase-stores { flex-direction:row; align-items:center; justify-content:center; padding:0; gap:3px; flex-wrap:wrap; max-width:76px; }
+.purchase-store-icon { display:inline-grid; place-items:center; flex:none; width:24px; height:24px; font-size:19px; border-radius:50%; background:#fff; overflow:hidden; }
+.purchase-store-icon img { display:block; width:100%; height:100%; object-fit:contain; }
+#shopping .purchase-compact .shop-compact-quantity { white-space:nowrap; overflow-wrap:normal; min-width:0; width:max-content; max-width:100%; justify-self:end; padding:5px 7px; font-size:clamp(11px,3.1vw,14px); }
+#shopping .purchase-compact--stacked { grid-template-columns:21px 28px minmax(0,1fr) max-content max-content; }
+#shopping .purchase-compact--stacked .check { grid-column:1; grid-row:1 / 3; }
+#shopping .purchase-compact--stacked .shop-compact-icon { grid-column:2; grid-row:1 / 3; }
+#shopping .purchase-compact--stacked .itemname { grid-column:3 / -1; grid-row:1; }
+#shopping .purchase-compact--stacked .purchase-price { grid-column:3; grid-row:2; justify-self:start; }
+#shopping .purchase-compact--stacked .purchase-stores { grid-column:4; grid-row:2; }
+#shopping .purchase-compact--stacked .shop-compact-quantity { grid-column:5; grid-row:2; white-space:normal; overflow-wrap:normal; }
+@media(max-width:360px) {
+  #shopping .purchase-compact { grid-template-columns:21px 24px minmax(0,1fr) max-content max-content max-content; gap:4px; }
+  .purchase-store-icon { width:21px; height:21px; font-size:16px; }
+  #shopping .purchase-compact .shop-compact-quantity { padding-inline:4px; }
+  #shopping .purchase-compact--stacked { grid-template-columns:21px 24px minmax(0,1fr) max-content max-content; }
+}
+
 </style>
 </head>
 <body>
@@ -1433,28 +1463,84 @@ function storeBadge(id) {
 function storeField(selected = '') {
   return `<label class="store-field">Магазин<select name="storeId"><option value="">Без магазина</option>${shoppingStores().map(store => `<option value="${escape(store.id)}" ${store.id === selected ? 'selected' : ''}>${escape(store.name)}</option>`).join('')}</select></label>`;
 }
-function purchaseMeta(rows) {
-  const actual = rows.flatMap(row=>receiptLinks.filter(link=>link.shopping_item_id===row.id));
-  if(actual.length) return `<span class="purchase-price"><small>По чекам</small>${money(actual.reduce((s,l)=>s+Number(l.allocated_price),0))}</span>`;
-  const prices = rows.filter(row => row.price != null);
-  const total = prices.reduce((sum, row) => sum + Math.round(Number(row.price) * 100), 0) / 100;
-  const stores = [...new Set(rows.map(row => row.store_id || ''))];
-  const partial = prices.length > 0 && prices.length < rows.length;
-  return `<span class="purchase-price" ${partial ? 'title="Цена указана для части покупки"' : ''}>${prices.length ? (partial ? '<small>Указано</small>' : '') + money(total) : ''}</span><span class="purchase-stores">${stores.map(id => storeBadge(id) || (stores.length > 1 ? '<span class="muted small">Без магазина</span>' : '')).join('')}</span>`;
+
+function purchaseReceiptEntries(rows) {
+  const ids=new Set(rows.map(row=>row.id));
+  const lines=new Map(receiptItems.map(line=>[line.id,line]));
+  const headers=new Map(receipts.map(receipt=>[receipt.id,receipt]));
+  return receiptLinks.filter(link=>ids.has(link.shopping_item_id)).map(link=>{
+    const line=lines.get(link.receipt_item_id);
+    return {link,line,receipt:headers.get(line?.receipt_id)};
+  });
+}
+function storeNameKey(name) {
+  return productKey(String(name||'')).replace(/[^\p{L}\p{N}]+/gu,'');
+}
+function actualStoreKey(name) {
+  const key=storeNameKey(name);
+  if(!key)return '';
+  return shoppingStores().find(store=>storeNameKey(store.name)===key)?.id || 'receipt:'+key;
+}
+function shoppingRowStoreKeys(row) {
+  const actual=purchaseReceiptEntries([row]);
+  return actual.length?[...new Set(actual.map(entry=>actualStoreKey(entry.receipt?.store_name)))]:[row.store_id||''];
+}
+function shoppingStoreChoices() {
+  const map=new Map(shoppingStores().map(store=>[store.id,store]));
+  for(const receipt of receipts){
+    const id=actualStoreKey(receipt.store_name);
+    if(id&&!map.has(id))map.set(id,{id,name:receipt.store_name,icon_value:'🏪'});
+  }
+  return [...map.values()].sort((a,b)=>categoryCollator.compare(a.name,b.name));
+}
+function shoppingStoreIcons(keys,actual=false) {
+  const map=new Map(shoppingStoreChoices().map(store=>[store.id,store]));
+  return '<span class="purchase-stores'+(actual?' receipt-store-icons':'')+'">'+[...new Set(keys)].filter(Boolean).map(id=>{
+    const store=map.get(id);
+    if(!store)return '';
+    const label=(actual?'Куплено: ':'Магазин: ')+store.name;
+    return '<span class="purchase-store-icon" role="img" aria-label="'+escape(label)+'" title="'+escape(label)+'">'+shoppingIconMarkup(store.icon_value||'🏪')+'</span>';
+  }).join('')+'</span>';
+}
+function compactQuantityText(value){
+  return displayShoppingQuantity(value).replace(/(\d)\s+б(?=\s|$)/g,'$1 бан.').replace(/(\d)\s+гр\.?($|\s)/g,'$1 г$2');
+}
+function receiptDisplayQuantity(rows, actual) {
+  const plan=compactQuantityText(quantityLabel(rows,undefined,'шт.'));
+  // Only infer a package count if the whole receipt line was assigned once.
+  // Never infer quantities from partial cost allocations.
+  if(!actual.length||!rows.every(row=>row.purchased&&actual.some(e=>e.link.shopping_item_id===row.id)))return {text:plan,title:'Количество по списку покупок'};
+  const values=actual.map(({link,line})=>{
+    if(link.allocated_quantity?.trim())return link.allocated_quantity.trim();
+    if(line&&line.quantity?.trim()&&receiptLinks.filter(l=>l.receipt_item_id===line.id).length===1&&Math.round(Number(link.allocated_price)*100)===Math.round(Number(line.total_price)*100))return line.quantity.trim();
+    return null;
+  });
+  if(values.some(value=>!value))return {text:plan,title:'Количество по списку; фактическое количество распределено не полностью'};
+  const text=compactQuantityText(quantityLabel(values.map(quantity=>({quantity})),undefined,'шт.'));
+  return {text,title:'Куплено по чекам; по списку: '+plan};
+}
+function purchaseMeta(rows,actual=purchaseReceiptEntries(rows)) {
+  const linked=new Set(actual.map(e=>e.link.shopping_item_id));
+  const manual=rows.filter(row=>!linked.has(row.id)&&row.price!=null);
+  const cents=n=>Math.round(Number(n||0)*100);
+  const total=(actual.reduce((sum,e)=>sum+cents(e.link.allocated_price),0)+manual.reduce((sum,row)=>sum+cents(row.price),0))/100;
+  const partial=rows.some(row=>!linked.has(row.id)&&row.price==null);
+  const label=actual.length?(manual.length?'Чек + план':'По чекам'):(partial&&manual.length?'Указано':'');
+  const keys=actual.length?actual.map(e=>actualStoreKey(e.receipt?.store_name)):rows.map(row=>row.store_id||'');
+  return '<span class="purchase-price"'+(label?' title="'+escape(label)+'"':'')+'>'+(label?'<small>'+label+'</small>':'')+((actual.length||manual.length)?escape(money(total)):'')+'</span>'+shoppingStoreIcons(keys,actual.length>0);
 }
 function shoppingDisplayGroups(groups) {
-  const filteredRows = groups.flatMap(group => group.rows).filter(row => shoppingStoreFilter === 'all' || (row.store_id || '') === shoppingStoreFilter);
-  if (!shoppingStoreOrder) return groupProducts(filteredRows).sort((a,b) => Number(a.purchased) - Number(b.purchased));
-  const buckets = new Map();
-  for (const row of filteredRows) {
-    const key = row.store_id || '';
-    if (!buckets.has(key)) buckets.set(key, []);
-    buckets.get(key).push(row);
+  const filteredRows=groups.flatMap(group=>group.rows).filter(row=>shoppingStoreFilter==='all'||shoppingRowStoreKeys(row).includes(shoppingStoreFilter));
+  if(!shoppingStoreOrder)return groupProducts(filteredRows).sort((a,b)=>Number(a.purchased)-Number(b.purchased));
+  const buckets=new Map(),stores=new Map(shoppingStoreChoices().map(store=>[store.id,store]));
+  for(const row of filteredRows){
+    const keys=shoppingRowStoreKeys(row).filter(Boolean).sort();
+    const key=JSON.stringify(keys);
+    if(!buckets.has(key))buckets.set(key,{keys,rows:[]});
+    buckets.get(key).rows.push(row);
   }
-  return [...buckets].sort(([a],[b]) => {
-    if (!a || !b) return a ? -1 : b ? 1 : 0;
-    return categoryCollator.compare(shoppingStores().find(s => s.id === a)?.name || '', shoppingStores().find(s => s.id === b)?.name || '');
-  }).flatMap(([storeId, rows]) => groupProducts(rows).sort((a,b) => Number(a.purchased) - Number(b.purchased)).map((group,index) => ({...group, storeId, storeHeading: index === 0})));
+  const heading=keys=>keys.length?keys.map(key=>stores.get(key)?.name||'Магазин').join(' · '):'Без магазина';
+  return [...buckets.values()].sort((a,b)=>Number(!a.keys.length)-Number(!b.keys.length)||categoryCollator.compare(heading(a.keys),heading(b.keys))).flatMap(bucket=>groupProducts(bucket.rows).sort((a,b)=>Number(a.purchased)-Number(b.purchased)).map((group,index)=>({...group,storeLabel:heading(bucket.keys),storeHeading:index===0})));
 }
 function setShoppingSettingsTab(value) {
   shoppingSettingsTab = value;
@@ -1676,19 +1762,22 @@ function renderShopping(groups, done) {
   const visible = shoppingCategoryFilter === 'all' ? [...groups] : groups.filter(group => {
     return (categoryOf(assignments, productKey(group.name)) || 'uncategorized') === shoppingCategoryFilter;
   });
-  if (shoppingStoreFilter !== 'all' && shoppingStoreFilter && !shoppingStores().some(store => store.id === shoppingStoreFilter)) shoppingStoreFilter = 'all';
+  if (shoppingStoreFilter !== 'all' && shoppingStoreFilter && !shoppingStoreChoices().some(store => store.id === shoppingStoreFilter)) shoppingStoreFilter = 'all';
   const rows = shoppingDisplayGroups(visible).map(group => {
-    const heading = group.storeHeading ? `<h3 class="store-group-heading">${storeBadge(group.storeId) || 'Без магазина'}</h3>` : '';
+    const heading = group.storeHeading ? `<h3 class="store-group-heading">${escape(group.storeLabel)}</h3>` : '';
     const productIcon = shoppingIconMarkup(shoppingIcon(group.name));
     if (!shoppingEditMode) {
-      const quantity = displayShoppingQuantity(quantityLabel(group.rows, undefined, 'шт.'));
+      const actual = purchaseReceiptEntries(group.rows);
+      const quantity = receiptDisplayQuantity(group.rows,actual);
+      const storeCount = new Set((actual.length?actual.map(e=>actualStoreKey(e.receipt?.store_name)):group.rows.map(row=>row.store_id)).filter(Boolean)).size;
+      const stacked = quantity.text.length>13 || storeCount>2 || (storeCount>1 && quantity.text.length>8);
       return `${heading}<div class="item purchase-group">
-        <div class="row purchase-entry purchase-compact ${group.purchased ? 'done' : ''}">
+        <div class="row purchase-entry purchase-compact ${stacked ? 'purchase-compact--stacked' : ''} ${group.purchased ? 'done' : ''}">
           ${checkedBox(group)}
           <span class="shop-icon shop-compact-icon" aria-hidden="true">${productIcon}</span>
           <div class="itemname">${escape(group.name)}</div>
-          ${purchaseMeta(group.rows)}
-          <span class="shop-read-quantity shop-compact-quantity">${escape(quantity)}</span>
+          ${purchaseMeta(group.rows,actual)}
+          <span class="shop-read-quantity shop-compact-quantity" title="${escape(quantity.title)}">${escape(quantity.text)}</span>
         </div>
       </div>`;
     }
@@ -1742,7 +1831,7 @@ function renderShopping(groups, done) {
       </form>
     </div>
     <div class="shopping-store-toolbar">
-      <label>Показать магазин<select data-store-filter aria-label="Фильтр по магазину"><option value="all">Все магазины</option><option value="" ${shoppingStoreFilter === '' ? 'selected' : ''}>Без магазина</option>${shoppingStores().map(store => `<option value="${escape(store.id)}" ${shoppingStoreFilter === store.id ? 'selected' : ''}>${escape(store.name)}</option>`).join('')}</select></label>
+      <label>Показать магазин<select data-store-filter aria-label="Фильтр по магазину"><option value="all">Все магазины</option><option value="" ${shoppingStoreFilter === '' ? 'selected' : ''}>Без магазина</option>${shoppingStoreChoices().map(store => `<option value="${escape(store.id)}" ${shoppingStoreFilter === store.id ? 'selected' : ''}>${escape(store.name)}</option>`).join('')}</select></label>
       <label>Порядок<select data-store-order aria-label="Порядок покупок"><option value="default">Обычный список</option><option value="stores" ${shoppingStoreOrder ? 'selected' : ''}>По магазинам</option></select></label>
     </div>
     <div class="shopping-category-toolbar">
